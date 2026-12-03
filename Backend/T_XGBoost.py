@@ -1,18 +1,34 @@
 #!/usr/bin/env python3
 """
-COMPUTER 2: Train XGBoost Model (Single 19-Class + Independent N, P, K)
-Saves Out-Of-Fold probabilities to `models_out/oof_xgboost.npz` for the final 3-model stack.
-
-Run: py step4b_train_xgboost.py
+XGBoost model definition: the hyperparameter grid of Table 2, the model builder and the class weights.
+The grid search, comparison and evaluation run in model_compare.py.
 """
-from pathlib import Path
+from itertools import product
+
 import numpy as np
 import pandas as pd
 
-from Backend.soil_stack_common import get_base_dataset, get_oof_probabilities, summarize_model_oof
+# Table 2. Hyperparameter Grid of the XGBoost Model. Parameters not in the table keep XGBoost's defaults.
+XGB_GRID = [
+    {"n_estimators": n, "max_depth": d, "learning_rate": lr, "subsample": ss, "colsample_bytree": cs}
+    for n, d, lr, ss, cs in product([100, 300, 500], [3, 5, 7], [0.01, 0.05, 0.1], [0.8, 1.0], [0.8, 1.0])
+]
+
+
+def make_xgb(params):
+    from xgboost import XGBClassifier
+
+    return XGBClassifier(**params, n_jobs=-1, random_state=42, verbosity=0)
+
+
+def balanced_weights(y):
+    """Class weights n / (k * count(class)): the smaller a class, the larger its weight (same as SVM 'balanced')."""
+    counts = pd.Series(y).value_counts()
+    return pd.Series(y).map(len(y) / (len(counts) * counts)).values
 
 
 def fit_predict_xgb(X_tr, y_tr, X_te, present):
+    """Fixed-parameter XGBoost used by T_strict_eval.py."""
     from xgboost import XGBClassifier
 
     idx_map = {c: i for i, c in enumerate(present)}
@@ -34,38 +50,3 @@ def fit_predict_xgb(X_tr, y_tr, X_te, present):
     )
     clf.fit(X_tr, yy, sample_weight=w)
     return clf.predict_proba(X_te)
-
-
-def main():
-    df, _, X88 = get_base_dataset()
-    groups = df["group"].values
-    pat_classes = np.unique(df["pattern"].values)
-    npk_classes = np.array([0, 1, 2])
-
-    print(f"[XGBoost] Training on {len(df)} photos using all 88 Color+Texture+Meta features...")
-    oof_pat = get_oof_probabilities(fit_predict_xgb, X88, df["pattern"].values, groups, pat_classes)
-    oof_N = get_oof_probabilities(fit_predict_xgb, X88, df["N"].values, groups, npk_classes)
-    oof_P = get_oof_probabilities(fit_predict_xgb, X88, df["P"].values, groups, npk_classes)
-    oof_K = get_oof_probabilities(fit_predict_xgb, X88, df["K"].values, groups, npk_classes)
-
-    out = Path("models_out")
-    out.mkdir(exist_ok=True)
-    np.savez_compressed(
-        out / "oof_xgboost.npz",
-        keys=df["key"].values,
-        pat_classes=pat_classes,
-        oof_pat=oof_pat,
-        oof_N=oof_N,
-        oof_P=oof_P,
-        oof_K=oof_K,
-    )
-
-    res = summarize_model_oof("XGBoost (Color+Tex)", df, oof_pat, oof_N, oof_P, oof_K, pat_classes)
-    res.to_csv(out / "results_xgboost.csv", index=False)
-    print("\n=== XGBOOST STANDALONE RESULTS ===")
-    print(res.to_string(index=False))
-    print(f"\nSaved OOF probabilities to: {out / 'oof_xgboost.npz'}")
-
-
-if __name__ == "__main__":
-    main()

@@ -59,7 +59,27 @@ def load_srgb(path, max_side):
         except Exception:
             pass
     img.thumbnail((max_side, max_side), Image.LANCZOS)
-    return np.asarray(img).astype(np.float64) / 255.0, cam
+    return trim_dark_border(np.asarray(img).astype(np.float64) / 255.0), cam
+
+
+def trim_dark_border(rgb, thr=0.08, frac=0.98, margin=2):
+    """Cut black letterbox bars (screenshots, video frames, chat apps) off the photo's edges.
+    A bar = an edge row/column where at least 98% of pixels are near-black; a few extra pixels go with it."""
+    dark = rgb.max(axis=2) < thr
+
+    def span(flags):
+        a, b = 0, len(flags)
+        while a < b and flags[a]:
+            a += 1
+        while b > a and flags[b - 1]:
+            b -= 1
+        return (a + margin if a else 0), (b - margin if b < len(flags) else b)
+
+    y0, y1 = span(dark.mean(axis=1) > frac)
+    x0, x1 = span(dark.mean(axis=0) > frac)
+    if y1 - y0 < rgb.shape[0] // 2 or x1 - x0 < rgb.shape[1] // 2:
+        return rgb                      # mostly dark photo: leave it alone
+    return rgb[y0:y1, x0:x1]
 
 
 def load_plain(path):

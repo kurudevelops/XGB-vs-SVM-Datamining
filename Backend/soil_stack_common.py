@@ -4,8 +4,9 @@ Shared feature extractor & deterministic CV splitter for multi-PC distributed tr
 Keep this file on every machine alongside `soil_common.py`.
 
 Settings (edit here, or override with environment variables, e.g.  set SOIL_BLOCK_SIZE=40 ):
-  BLOCK_SIZE  photos per held-out block (consecutive photos of one pattern + phone). 20 = strict, 5 = loose.
-  USE_META    False -> the 9 "meta" columns (camera, container/paper, soil-area ratio, constants) are zeroed, so models
+  BLOCK_SIZE  photos per group (consecutive photos of one pattern + phone). Default 5 = one soil portion
+              (each portion is photographed 5 times), so all photos of a portion stay in the same fold.
+  USE_META    False (default) -> the 9 "meta" columns (camera, container/paper, soil-area ratio, constants) are zeroed, so models
               cannot use the phone or framing as a shortcut. Shapes stay the same, so every script keeps working.
 """
 import os
@@ -18,13 +19,15 @@ from scipy import ndimage as ndi
 from scipy.stats import skew
 from skimage.color import rgb2lab
 from skimage.feature import graycomatrix, graycoprops, local_binary_pattern
-from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
 from sklearn.model_selection import GroupKFold
 
-from soil_common import load_plain
+try:
+    from soil_common import load_plain
+except ImportError:  # imported as Backend.soil_stack_common from the repo root
+    from Backend.soil_common import load_plain
 
-BLOCK_SIZE = int(os.environ.get("SOIL_BLOCK_SIZE", 20))
-USE_META = os.environ.get("SOIL_USE_META", "1") != "0"
+BLOCK_SIZE = int(os.environ.get("SOIL_BLOCK_SIZE", 5))
+USE_META = os.environ.get("SOIL_USE_META", "0") != "0"
 N_FOLDS = 5
 
 
@@ -200,49 +203,3 @@ def get_oof_probabilities(fit_predict_proba_fn, X, y, groups, classes, n_splits=
             oof[te, c_idx] = probs[:, j]
     return oof
 
-
-def summarize_model_oof(model_name, df, oof_pat, oof_N, oof_P, oof_K, pat_classes):
-    """Evaluates Single 19-Class vs. 3 Independent NPK models from their OOF probability matrices."""
-    pat_classes = np.asarray(pat_classes)
-    pred_pat_single = pat_classes[oof_pat.argmax(axis=1)]
-    n_s = np.array([int(str(p)[0]) for p in pred_pat_single])
-    p_s = np.array([int(str(p)[1]) for p in pred_pat_single])
-    k_s = np.array([int(str(p)[2]) for p in pred_pat_single])
-
-    n_i = np.array([0, 1, 2])[oof_N.argmax(axis=1)]
-    p_i = np.array([0, 1, 2])[oof_P.argmax(axis=1)]
-    k_i = np.array([0, 1, 2])[oof_K.argmax(axis=1)]
-    pred_pat_ind = np.array([f"{n}{p}{k}" for n, p, k in zip(n_i, p_i, k_i)])
-
-    y_pat = df["pattern"].values
-    rows = [
-        {
-            "Model": model_name, "Target": "N",
-            "Single_19Class_Acc": accuracy_score(df["N"], n_s),
-            "Independent_NPK_Acc": accuracy_score(df["N"], n_i),
-            "Independent_BalAcc": balanced_accuracy_score(df["N"], n_i),
-            "Independent_MacroF1": f1_score(df["N"], n_i, average="macro", zero_division=0),
-        },
-        {
-            "Model": model_name, "Target": "P",
-            "Single_19Class_Acc": accuracy_score(df["P"], p_s),
-            "Independent_NPK_Acc": accuracy_score(df["P"], p_i),
-            "Independent_BalAcc": balanced_accuracy_score(df["P"], p_i),
-            "Independent_MacroF1": f1_score(df["P"], p_i, average="macro", zero_division=0),
-        },
-        {
-            "Model": model_name, "Target": "K",
-            "Single_19Class_Acc": accuracy_score(df["K"], k_s),
-            "Independent_NPK_Acc": accuracy_score(df["K"], k_i),
-            "Independent_BalAcc": balanced_accuracy_score(df["K"], k_i),
-            "Independent_MacroF1": f1_score(df["K"], k_i, average="macro", zero_division=0),
-        },
-        {
-            "Model": model_name, "Target": "Pattern_All3",
-            "Single_19Class_Acc": accuracy_score(y_pat, pred_pat_single),
-            "Independent_NPK_Acc": accuracy_score(y_pat, pred_pat_ind),
-            "Independent_BalAcc": balanced_accuracy_score(y_pat, pred_pat_ind),
-            "Independent_MacroF1": f1_score(y_pat, pred_pat_ind, average="macro", zero_division=0),
-        },
-    ]
-    return pd.DataFrame(rows)

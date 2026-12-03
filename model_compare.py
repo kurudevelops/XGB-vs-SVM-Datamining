@@ -1,142 +1,248 @@
 #!/usr/bin/env python3
 """
-Fin mod: Model Comparison Results
-Run: py model_compare.py
+Model comparison: SVM vs XGBoost for each nutrient (N, P, K), following the paper's methodology.
+
+For each nutrient separately:
+  1. Split the photo groups 80/20 into training and testing, stratified by that nutrient's class. A group is 5
+     consecutive photos of one pattern and phone (one soil portion), so a portion is never in both sets.
+  2. Grid search on the training set: every combination of Table 1 (SVM) and Table 2 (XGBoost), scored with
+     5-fold stratified group cross-validation. Class weights handle the class imbalance.
+  3. Best combination per model = highest cross-validated macro F1. It is refit on the whole training set.
+  4. Test both best models on the testing set: accuracy, macro precision, macro recall, macro F1, RMSE,
+     Cohen's kappa, confusion matrix and training time. To check the score is real:
+       - baseline: always predicting the most common training class;
+       - permutation test: the labels are shuffled between groups and the cross-validation is re-run
+         N_PERMUTATIONS times; p < 0.05 means the model learned more than chance.
+  5. Winner per nutrient = the model with the higher cross-validated macro F1 (picked without using the test set).
+     McNemar's test on the testing set says whether the two models differ significantly.
+
+Features: the 79 soil features of the pipeline (39 CIELAB colour + 40 texture), meta columns not used.
+Run from the repo root: py model_compare.py          Outputs: models_out/comparison/
 """
+import json
+import time
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import classification_report, confusion_matrix
-from sklearn.model_selection import GroupKFold
+from scipy.stats import binomtest
+from sklearn.metrics import (accuracy_score, cohen_kappa_score, confusion_matrix, f1_score,
+                             precision_recall_fscore_support, precision_score, recall_score)
+from sklearn.model_selection import StratifiedGroupKFold
 
-from Backend.soil_stack_common import BLOCK_SIZE, N_FOLDS, USE_META, get_base_dataset, summarize_model_oof
+from Backend.soil_stack_common import BLOCK_SIZE, USE_META, get_base_dataset
+from Backend.T_SVM import SVM_GRID, make_svm
+from Backend.T_XGBoost import XGB_GRID, balanced_weights, make_xgb
+
+OUT = Path("models_out") / "comparison"
+NUTRIENTS = ["N", "P", "K"]
+LEVEL = {0: "Low", 1: "Medium", 2: "High"}
+N_FEATURES = 79          # 39 CIELAB colour + 40 texture
+CV_FOLDS = 5
+TEST_SHARE = 0.20        # 1 of 5 stratified group folds
+N_PERMUTATIONS = 100
+SEED = 42
+GRIDS = {"SVM": SVM_GRID, "XGBoost": XGB_GRID}
 
 
-def stack_oof_probs(prob_list, y, groups, classes, n_splits=N_FOLDS):
-    """Fits a regularized LogisticRegression meta-learner on the concatenated OOF probabilities."""
-    X_meta = np.hstack(prob_list)
-    classes = np.asarray(classes)
-    oof_stack = np.zeros((len(y), len(classes)), dtype=np.float32)
-    gkf = GroupKFold(n_splits=min(n_splits, len(np.unique(groups))))
+def fit(model_name, params, X, y):
+    t0 = time.perf_counter()
+    if model_name == "SVM":
+        model = make_svm(params).fit(X, y)
+    else:
+        model = make_xgb(params).fit(X, y, sample_weight=balanced_weights(y))
+    return model, time.perf_counter() - t0
 
-    for tr, te in gkf.split(X_meta, y, groups):
-        present = np.unique(y[tr])
-        if len(present) < 2:
-            c_idx = int(np.where(classes == present[0])[0][0])
-            oof_stack[te, c_idx] = 1.0
-            continue
-        meta = LogisticRegression(C=1.0, max_iter=2000, class_weight="balanced", random_state=42)
-        meta.fit(X_meta[tr], y[tr])
-        probs = meta.predict_proba(X_meta[te])
-        for j, c in enumerate(meta.classes_):
-            c_idx = int(np.where(classes == c)[0][0])
-            oof_stack[te, c_idx] = probs[:, j]
-    return oof_stack
+
+def scores(y, pred):
+    y, pred = np.asarray(y), np.asarray(pred)
+    return {
+        "accuracy": accuracy_score(y, pred),
+        "precision_macro": precision_score(y, pred, average="macro", zero_division=0),
+        "recall_macro": recall_score(y, pred, average="macro", zero_division=0),
+        "f1_macro": f1_score(y, pred, average="macro", zero_division=0),
+        "rmse": float(np.sqrt(np.mean((y - pred) ** 2))),
+        "cohen_kappa": cohen_kappa_score(y, pred),
+    }
+
+
+def cv_predict(model_name, params, X, y, groups):
+    """Out-of-fold predictions of 5-fold stratified group cross-validation, total fit time, std of fold macro F1."""
+    pred = np.empty_like(y)
+    fit_time, fold_f1 = 0.0, []
+    for tr, va in StratifiedGroupKFold(CV_FOLDS, shuffle=True, random_state=SEED).split(X, y, groups):
+        model, t = fit(model_name, params, X[tr], y[tr])
+        pred[va] = model.predict(X[va])
+        fit_time += t
+        fold_f1.append(f1_score(y[va], pred[va], average="macro", zero_division=0))
+    return pred, fit_time, float(np.std(fold_f1))
+
+
+def permutation_test(model_name, params, X, y, groups, real_f1, rng):
+    """Shuffle the labels between groups (a group has one label), re-run the CV; p = share of shuffles that score >= real."""
+    _, inv = np.unique(groups, return_inverse=True)
+    group_label = pd.Series(y).groupby(inv).first().values
+    null = []
+    for _ in range(N_PERMUTATIONS):
+        y_perm = rng.permutation(group_label)[inv]
+        pred, _, _ = cv_predict(model_name, params, X, y_perm, groups)
+        null.append(f1_score(y_perm, pred, average="macro", zero_division=0))
+    null = np.array(null)
+    return float((np.sum(null >= real_f1) + 1) / (N_PERMUTATIONS + 1)), float(null.mean())
 
 
 def main():
-    out = Path("models_out")
-    req_files = ["oof_svm.npz", "oof_xgboost.npz", "oof_hybrid.npz"]
-    for f in req_files:
-        if not (out / f).exists():
-            raise SystemExit(f"Missing {out / f}. Make sure you ran step4a, step4b, and step4c and copied the .npz files into models_out/.")
-
-    df, _, _ = get_base_dataset()
+    OUT.mkdir(parents=True, exist_ok=True)
+    df, _, X88 = get_base_dataset()
+    X = X88[:, :N_FEATURES]
     groups = df["group"].values
-    pat_classes = np.unique(df["pattern"].values)
-    npk_classes = np.array([0, 1, 2])
+    rng = np.random.default_rng(SEED)
+    t_start = time.time()
+    print(f"[compare] {len(df)} photos, {df['pattern'].nunique()} patterns, {len(np.unique(groups))} groups of "
+          f"{BLOCK_SIZE} photos | {N_FEATURES} features | grids: SVM {len(SVM_GRID)}, XGBoost {len(XGB_GRID)}")
 
-    svm = np.load(out / "oof_svm.npz", allow_pickle=True)
-    xgb = np.load(out / "oof_xgboost.npz", allow_pickle=True)
-    hyb = np.load(out / "oof_hybrid.npz", allow_pickle=True)
+    grid_rows, test_rows, cm_rows, class_rows, split_rows, pred_rows = [], [], [], [], [], []
+    for nut in NUTRIENTS:
+        y = df[nut].values
+        tr, te = next(StratifiedGroupKFold(round(1 / TEST_SHARE), shuffle=True, random_state=SEED).split(X, y, groups))
+        for name, idx in (("train", tr), ("test", te)):
+            split_rows.append({"nutrient": nut, "set": name, "photos": len(idx), "groups": len(np.unique(groups[idx])),
+                               **{f"photos_{LEVEL[c]}": int((y[idx] == c).sum()) for c in LEVEL}})
 
-    # Verify that all 3 computers evaluated the exact same photo order
-    if not (np.array_equal(df["key"].values, svm["keys"]) and np.array_equal(df["key"].values, xgb["keys"]) and np.array_equal(df["key"].values, hyb["keys"])):
-        raise SystemExit("Key mismatch between .npz files! Ensure all computers used the same wb_report.csv and masks.")
+        best = {}
+        for model_name, grid in GRIDS.items():
+            rows = []
+            for i, params in enumerate(grid, 1):
+                pred, t, sd = cv_predict(model_name, params, X[tr], y[tr], groups[tr])
+                rows.append({"nutrient": nut, "model": model_name, "combo": i, "params": json.dumps(params),
+                             **scores(y[tr], pred), "f1_macro_fold_std": sd, "train_time_s": t})
+                if i % 10 == 0 or i == len(grid):
+                    print(f"  [{time.time() - t_start:6.0f}s] {nut} {model_name}: {i}/{len(grid)} combinations")
+            grid_rows += rows
+            top = pd.DataFrame(rows).sort_values(["f1_macro", "cohen_kappa", "train_time_s"],
+                                                 ascending=[False, False, True]).iloc[0]
+            params = grid[int(top["combo"]) - 1]
 
-    # 1. Summarize the 3 individual pillar models
-    t_svm = summarize_model_oof("1. SVM (Color)", df, svm["oof_pat"], svm["oof_N"], svm["oof_P"], svm["oof_K"], pat_classes)
-    t_xgb = summarize_model_oof("2. XGBoost (Color+Tex)", df, xgb["oof_pat"], xgb["oof_N"], xgb["oof_P"], xgb["oof_K"], pat_classes)
-    t_hyb = summarize_model_oof("3. Hybrid (CNN x Net-88)", df, hyb["oof_pat"], hyb["oof_N"], hyb["oof_P"], hyb["oof_K"], pat_classes)
+            model, t_fit = fit(model_name, params, X[tr], y[tr])
+            pred = model.predict(X[te])
+            p_value, null_f1 = permutation_test(model_name, params, X[tr], y[tr], groups[tr], top["f1_macro"], rng)
+            baseline = np.full(len(te), pd.Series(y[tr]).mode()[0])
+            base = scores(y[te], baseline)
+            best[model_name] = pred
+            test_rows.append({
+                "nutrient": nut, "model": model_name, "params": json.dumps(params),
+                "cv_f1_macro": top["f1_macro"], "cv_f1_macro_fold_std": top["f1_macro_fold_std"],
+                **{f"test_{k}": v for k, v in scores(y[te], pred).items()},
+                "train_time_s": t_fit,
+                "baseline_accuracy": base["accuracy"], "baseline_f1_macro": base["f1_macro"],
+                "permutation_p": p_value, "permutation_mean_f1": null_f1,
+                "beats_chance": p_value < 0.05,
+            })
+            cm = confusion_matrix(y[te], pred, labels=[0, 1, 2])
+            for i in range(3):
+                cm_rows.append({"nutrient": nut, "model": model_name, "actual": LEVEL[i],
+                                **{f"pred_{LEVEL[j]}": int(cm[i, j]) for j in range(3)}})
+            P, R, F, S = precision_recall_fscore_support(y[te], pred, labels=[0, 1, 2], zero_division=0)
+            for c in range(3):
+                class_rows.append({"nutrient": nut, "model": model_name, "class": LEVEL[c],
+                                   "precision": P[c], "recall": R[c], "f1": F[c], "support": int(S[c])})
+            print(f"  [{time.time() - t_start:6.0f}s] {nut} {model_name} best {params} | CV F1 {top['f1_macro']:.3f} | "
+                  f"test F1 {test_rows[-1]['test_f1_macro']:.3f} | permutation p {p_value:.3f}")
 
-    # 2. Soft-Voting Ensemble (Average probabilities of SVM + XGBoost + Hybrid)
-    sv_pat = (svm["oof_pat"] + xgb["oof_pat"] + hyb["oof_pat"]) / 3.0
-    sv_N = (svm["oof_N"] + xgb["oof_N"] + hyb["oof_N"]) / 3.0
-    sv_P = (svm["oof_P"] + xgb["oof_P"] + hyb["oof_P"]) / 3.0
-    sv_K = (svm["oof_K"] + xgb["oof_K"] + hyb["oof_K"]) / 3.0
-    t_sv = summarize_model_oof("4. Soft-Vote (3-Model Avg)", df, sv_pat, sv_N, sv_P, sv_K, pat_classes)
+        # winner (chosen on CV, not on the test set) + McNemar on the test set
+        cur = [r for r in test_rows if r["nutrient"] == nut]
+        winner = max(cur, key=lambda r: r["cv_f1_macro"])["model"]
+        s_ok, x_ok = best["SVM"] == y[te], best["XGBoost"] == y[te]
+        b, c = int((s_ok & ~x_ok).sum()), int((~s_ok & x_ok).sum())
+        p_mc = binomtest(b, b + c, 0.5).pvalue if b + c else 1.0
+        for r in cur:
+            r.update({"winner": r["model"] == winner, "mcnemar_only_svm_right": b, "mcnemar_only_xgb_right": c,
+                      "mcnemar_p": p_mc, "difference_significant": p_mc < 0.05})
+        pred_rows.append(pd.DataFrame({"nutrient": nut, "pattern": df["pattern"].values[te], "file": df["file"].values[te],
+                                       "group": groups[te], "actual": y[te],
+                                       "svm_pred": best["SVM"], "xgb_pred": best["XGBoost"]}))
 
-    # 3. Meta-Learner Stack (Logistic Regression on SVM + XGBoost + Hybrid OOF Probabilities)
-    st_pat = stack_oof_probs([svm["oof_pat"], xgb["oof_pat"], hyb["oof_pat"]], df["pattern"].values, groups, pat_classes)
-    st_N = stack_oof_probs([svm["oof_N"], xgb["oof_N"], hyb["oof_N"]], df["N"].values, groups, npk_classes)
-    st_P = stack_oof_probs([svm["oof_P"], xgb["oof_P"], hyb["oof_P"]], df["P"].values, groups, npk_classes)
-    st_K = stack_oof_probs([svm["oof_K"], xgb["oof_K"], hyb["oof_K"]], df["K"].values, groups, npk_classes)
-    t_st = summarize_model_oof("5. 3-Model Stack (Meta-LR)", df, st_pat, st_N, st_P, st_K, pat_classes)
+    pd.DataFrame(grid_rows).to_csv(OUT / "grid_search_all_combinations.csv", index=False)
+    res = pd.DataFrame(test_rows)
+    res.to_csv(OUT / "test_results.csv", index=False)
+    pd.DataFrame(cm_rows).to_csv(OUT / "confusion_matrices.csv", index=False)
+    pd.DataFrame(class_rows).to_csv(OUT / "per_class_test.csv", index=False)
+    pd.DataFrame(split_rows).to_csv(OUT / "train_test_split.csv", index=False)
+    pd.concat(pred_rows).to_csv(OUT / "test_predictions.csv", index=False)
 
-    # Combine all results into Master CSV
-    tables = [t_svm, t_xgb, t_hyb, t_sv, t_st]
-    if (out / "results_hybrid_ablation.csv").exists():
-        ab = pd.read_csv(out / "results_hybrid_ablation.csv")
-        ab_sub = ab[ab["Model"].isin(["2D-CNN Only", "Net-88 Only"])]
-        tables = [t_svm, t_xgb, ab_sub, t_hyb, t_sv, t_st]
-
-    master = pd.concat(tables, ignore_index=True)
-    master["Gain_Ind_vs_Single_Pct"] = ((master["Independent_NPK_Acc"] - master["Single_19Class_Acc"]) * 100).map(lambda v: f"{v:+.2f}%")
-    master["Single_19Class_Acc_Pct"] = (master["Single_19Class_Acc"] * 100).map(lambda v: f"{v:.2f}%")
-    master["Independent_NPK_Acc_Pct"] = (master["Independent_NPK_Acc"] * 100).map(lambda v: f"{v:.2f}%")
-    master["Independent_BalAcc_Pct"] = (master["Independent_BalAcc"] * 100).map(lambda v: f"{v:.2f}%")
-    master["Independent_MacroF1_Pct"] = (master["Independent_MacroF1"] * 100).map(lambda v: f"{v:.2f}%")
-
-    master.to_csv(out / "master_comparison.csv", index=False)
-
-    # Save per-photo predictions
-    pred_df = pd.DataFrame({
-        "pattern": df["pattern"],
-        "file": df["file"],
-        "camera": df["camera"],
-        "mode": df["mode"],
-        "true_N": df["N"], "true_P": df["P"], "true_K": df["K"],
-        "SVM_N": svm["oof_N"].argmax(1), "SOFT_N": sv_N.argmax(1), "XGB_N": xgb["oof_N"].argmax(1), "HYB_N": hyb["oof_N"].argmax(1), "STACK_N": st_N.argmax(1),
-        "SVM_P": svm["oof_P"].argmax(1), "SOFT_P": sv_P.argmax(1), "XGB_P": xgb["oof_P"].argmax(1), "HYB_P": hyb["oof_P"].argmax(1), "STACK_P": st_P.argmax(1),
-        "SVM_K": svm["oof_K"].argmax(1), "SOFT_K": sv_K.argmax(1), "XGB_K": xgb["oof_K"].argmax(1), "HYB_K": hyb["oof_K"].argmax(1), "STACK_K": st_K.argmax(1),
-    })
-    pred_df.to_csv(out / "final_stack_predictions.csv", index=False)
-
-    # Build text report
-    display_cols = ["Model", "Target", "Single_19Class_Acc_Pct", "Independent_NPK_Acc_Pct", "Gain_Ind_vs_Single_Pct", "Independent_BalAcc_Pct", "Independent_MacroF1_Pct"]
-    report_lines = [
-        "==========================================================================================",
-        " 3-MODEL STACK THESIS REPORT: SVM + XGBoost + Hybrid (CNN x Net-88)",
-        "==========================================================================================",
-        f"Total Photos Evaluated: {len(df)} | Total NPK Patterns: {len(pat_classes)} | Validation: {N_FOLDS}-fold GroupKFold, whole blocks of {BLOCK_SIZE} consecutive photos held out | meta features {'ON' if USE_META else 'OFF'}",
+    cols = ["nutrient", "model", "winner", "cv_f1_macro", "test_accuracy", "test_precision_macro", "test_recall_macro",
+            "test_f1_macro", "test_rmse", "test_cohen_kappa", "train_time_s", "baseline_f1_macro", "permutation_p",
+            "mcnemar_p"]
+    lines = [
+        "SVM vs XGBoost per nutrient",
+        f"{len(df)} photos | {df['pattern'].nunique()} patterns | groups of {BLOCK_SIZE} consecutive photos | "
+        f"{N_FEATURES} features (meta {'ON' if USE_META else 'OFF'}) | 80/20 group split | {CV_FOLDS}-fold stratified "
+        f"group CV | {N_PERMUTATIONS} permutations",
         "",
-        master[display_cols].to_string(index=False),
+        res[cols].round(4).to_string(index=False),
         "",
-        "==========================================================================================",
-        " DETAILED CLASSIFICATION REPORTS FOR 3-MODEL STACK (INDEPENDENT NPK)",
-        "==========================================================================================",
+        "Best parameters:",
+        *[f"  {r.nutrient} {r.model}: {r.params}" for r in res.itertuples()],
+        "",
+        "winner = higher cross-validated macro F1 (test set not used to choose).",
+        "permutation_p < 0.05: the model scores better than with shuffled labels, i.e. it learned more than chance.",
+        "mcnemar_p < 0.05: SVM and XGBoost differ significantly on the testing set.",
     ]
-    for nut, target_col, oof_m in [("Nitrogen (N)", "N", st_N), ("Phosphorus (P)", "P", st_P), ("Potassium (K)", "K", st_K)]:
-        y_true = df[target_col].values
-        y_pred = oof_m.argmax(axis=1)
-        report_lines.append(f"\n--- {nut} (0=Low, 1=Medium, 2=High) ---")
-        report_lines.append(classification_report(y_true, y_pred, digits=3, zero_division=0))
-        cm = confusion_matrix(y_true, y_pred, labels=[0, 1, 2])
-        report_lines.append("Confusion Matrix (rows=Actual 0/1/2, cols=Predicted 0/1/2):\n" + str(cm))
+    (OUT / "summary.txt").write_text("\n".join(lines), encoding="utf-8")
+    print("\n" + "\n".join(lines))
+    plot(res, pd.DataFrame(cm_rows))
+    print(f"\nSaved results to {OUT}/  ({time.time() - t_start:.0f}s)")
 
-    report_lines += [
-        "",
-        "NOTES FOR THE THESIS",
-        f"- All scores are out-of-fold on held-out blocks of {BLOCK_SIZE} photos from phones and patterns that appear in training.",
-        "- They do NOT measure performance on a phone the models never saw, or on an NPK pattern never seen (see T_strict_eval.py).",
-        "- The stack is fit on the same out-of-fold probabilities it is scored on (through its own grouped CV), so differences of",
-        "  1-3 points between the stack, the soft vote and the best single model are within noise.",
-    ]
-    (out / "stack_summary_report.txt").write_text("\n".join(report_lines), encoding="utf-8")
-    print("\n".join(report_lines[:35]))
-    print(f"\nSaved Master CSV -> {out / 'master_comparison.csv'}")
-    print(f"Saved Full Text Report -> {out / 'stack_summary_report.txt'}")
+
+def plot(res, cm):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    col = {"SVM": "#257de0", "XGBoost": "#f47230"}
+    mets = [("test_accuracy", "Accuracy"), ("test_precision_macro", "Precision\n(macro)"),
+            ("test_recall_macro", "Recall\n(macro)"), ("test_f1_macro", "F1\n(macro)"), ("test_cohen_kappa", "Kappa")]
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.2), sharey=True)
+    for ax, nut in zip(axes, NUTRIENTS):
+        d = res[res.nutrient == nut].set_index("model")
+        x = np.arange(len(mets))
+        for k, m in enumerate(["SVM", "XGBoost"]):
+            vals = [d.loc[m, c] for c, _ in mets]
+            label = m + (" (winner)" if d.loc[m, "winner"] else "")
+            ax.bar(x + (k - 0.5) * 0.4, vals, 0.38, color=col[m], label=label, zorder=2)
+            for xi, v in zip(x + (k - 0.5) * 0.4, vals):
+                ax.text(xi, max(v, 0) + 0.01, f"{v:.2f}", ha="center", fontsize=7)
+        ax.axhline(d["baseline_f1_macro"].iloc[0], color="#666", ls="--", lw=1)
+        ax.set_xticks(x, [l for _, l in mets], fontsize=8)
+        ax.set_ylim(min(0, res["test_cohen_kappa"].min() - 0.05), 1.05)
+        ax.set_title(f"{nut}  (dashed = baseline macro F1)", loc="left", fontsize=10)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.grid(axis="y", color="#e6e6e6", zorder=0)
+        ax.legend(frameon=False, fontsize=8)
+    fig.suptitle("SVM vs XGBoost on the testing set (best parameters from the grid search)", x=0.01, ha="left")
+    fig.tight_layout()
+    fig.savefig(OUT / "test_metrics.png", dpi=200, bbox_inches="tight")
+
+    fig, axes = plt.subplots(2, 3, figsize=(12, 7.5))
+    for r, m in enumerate(["SVM", "XGBoost"]):
+        for c, nut in enumerate(NUTRIENTS):
+            ax = axes[r, c]
+            mat = cm[(cm.model == m) & (cm.nutrient == nut)][["pred_Low", "pred_Medium", "pred_High"]].to_numpy()
+            norm = mat / np.maximum(mat.sum(1, keepdims=True), 1)
+            ax.imshow(norm, cmap="Blues", vmin=0, vmax=1)
+            for i in range(3):
+                for j in range(3):
+                    ax.text(j, i, f"{norm[i, j]:.0%}\n({mat[i, j]})", ha="center", va="center", fontsize=9,
+                            color="white" if norm[i, j] > 0.55 else "black")
+            ax.set_xticks(range(3), list(LEVEL.values()))
+            ax.set_yticks(range(3), list(LEVEL.values()))
+            ax.set_xlabel("Predicted")
+            ax.set_ylabel(f"{m}\nActual" if c == 0 else "Actual")
+            ax.set_title(nut)
+    fig.suptitle("Confusion matrices on the testing set (row % = recall)", x=0.01, ha="left")
+    fig.tight_layout()
+    fig.savefig(OUT / "confusion_matrices.png", dpi=200, bbox_inches="tight")
+    plt.close("all")
 
 
 if __name__ == "__main__":

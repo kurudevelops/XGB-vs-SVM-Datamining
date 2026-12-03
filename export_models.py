@@ -1,132 +1,56 @@
 #!/usr/bin/env python3
 """
-5th Mod
+Production export: for each nutrient, trains the winning model of model_compare.py (SVM or XGBoost, with its best
+parameters) on 100% of the photos and saves them in models_out/production_stack.joblib for the API.
+Run model_compare.py first.   Run: py export_models.py
 """
+import json
 from pathlib import Path
 
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.decomposition import PCA
-from sklearn.linear_model import LogisticRegression
-from sklearn.neural_network import MLPClassifier
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
-from sklearn.svm import SVC
-from xgboost import XGBClassifier
 
-from Backend.soil_stack_common import BLOCK_SIZE, N_FOLDS, USE_META, get_base_dataset
-from Backend.T_cnn_n88 import get_cnn_embeddings
-
-
-def get_xgb_weights(y, classes):
-    idx_map = {c: i for i, c in enumerate(classes)}
-    yy = np.array([idx_map[v] for v in y])
-    w = pd.Series(yy).map(len(yy) / (len(classes) * pd.Series(yy).value_counts())).values
-    return yy, w
+from Backend.soil_stack_common import BLOCK_SIZE, USE_META, get_base_dataset
+from Backend.T_SVM import make_svm
+from Backend.T_XGBoost import balanced_weights, make_xgb
+from model_compare import N_FEATURES
 
 
 def main():
     out = Path("models_out")
-    out.mkdir(exist_ok=True)
-    
-    print("Loading 19-pattern dataset and OOF predictions...")
-    df, X_color_meta, X88 = get_base_dataset()
-    X_cnn = get_cnn_embeddings(df, backbone="resnet50")
-    X_hybrid = np.hstack([X88, X_cnn])
-    
-    req_files = ["oof_svm.npz", "oof_xgboost.npz", "oof_hybrid.npz"]
-    for f in req_files:
-        if not (out / f).exists():
-            raise SystemExit(f"Missing {out / f}. Run the 3 training scripts first.")
-            
-    svm_oof = np.load(out / "oof_svm.npz", allow_pickle=True)
-    xgb_oof = np.load(out / "oof_xgboost.npz", allow_pickle=True)
-    hyb_oof = np.load(out / "oof_hybrid.npz", allow_pickle=True)
-    
-    npk_classes = np.array([0, 1, 2])
-    
-    # Structure the payload for the Chatbot API
+    res_path = out / "comparison" / "test_results.csv"
+    if not res_path.exists():
+        raise SystemExit(f"Missing {res_path}. Run model_compare.py first.")
+    res = pd.read_csv(res_path)
+
+    df, _, X88 = get_base_dataset()
+    X = X88[:, :N_FEATURES]
+
     production_dict = {
-        "classes": npk_classes,
-        "models": {"N": {}, "P": {}, "K": {}},
+        "classes": np.array([0, 1, 2]),
+        "n_features": N_FEATURES,
+        "models": {},
         "info": {
             "n_photos": int(len(df)),
             "patterns": sorted(df["pattern"].unique().tolist()),
-            "validation": f"{N_FOLDS}-fold GroupKFold, blocks of {BLOCK_SIZE} consecutive photos",
+            "selection": f"winner per nutrient by 5-fold stratified group CV macro F1 (groups of {BLOCK_SIZE} photos)",
             "meta_features_used": bool(USE_META),
-            "n_features_88": int(X88.shape[1]),
-            "not_validated_on": "phones never seen in training, NPK patterns never seen in training",
         },
     }
-    
     for target in ["N", "P", "K"]:
-        print(f"\n--- Training 100% Production Models for {target} ---")
+        win = res[(res["nutrient"] == target) & (res["winner"])].iloc[0]
+        params = json.loads(win["params"])
         y = df[target].values
-        
-        # 1. SVM (Color + Meta)
-        print("Training SVM...")
-        svm = make_pipeline(
-            StandardScaler(), 
-            SVC(kernel="rbf", C=10.0, probability=True, class_weight="balanced", random_state=42)
-        )
-        svm.fit(X_color_meta, y)
-        
-        # 2. XGBoost (88 Features)
-        print("Training XGBoost...")
-        yy, w = get_xgb_weights(y, np.unique(y))     # labels must be 0..k-1 for the classes actually present
-        xgb = XGBClassifier(
-            n_estimators=250, max_depth=4, learning_rate=0.05, subsample=0.8,
-            colsample_bytree=0.8, min_child_weight=2, reg_alpha=0.0, reg_lambda=2.0,
-            n_jobs=-1, random_state=42, verbosity=0
-        )
-        xgb.fit(X88, yy, sample_weight=w)
-        
-        # 3. Hybrid (CNN x Net-88)
-        print("Training Hybrid...")
-        n_88_cols = X88.shape[1]
-        X88_all, Xcnn_all = X_hybrid[:, :n_88_cols], X_hybrid[:, n_88_cols:]
-        
-        s88 = StandardScaler()
-        X88_s = s88.fit_transform(X88_all)
-        
-        scnn = StandardScaler()
-        Xcnn_s = scnn.fit_transform(Xcnn_all)
-        
-        n_comp = min(48, Xcnn_s.shape[0] - 1, Xcnn_s.shape[1])
-        pca = PCA(n_components=n_comp, random_state=42)
-        Xcnn_p = pca.fit_transform(Xcnn_s)
-        
-        X_fused = np.hstack([X88_s, Xcnn_p])
-        
-        hyb = MLPClassifier(
-            hidden_layer_sizes=(160, 80), activation="relu", alpha=0.6, 
-            learning_rate_init=0.002, max_iter=300, early_stopping=False, random_state=42
-        )
-        hyb.fit(X_fused, y)
-        
-        # 4. Meta-Learner Stack
-        print("Training Meta-Learner Stack...")
-        X_meta = np.hstack([svm_oof[f"oof_{target}"], xgb_oof[f"oof_{target}"], hyb_oof[f"oof_{target}"]])
-        meta_lr = LogisticRegression(C=1.0, max_iter=2000, class_weight="balanced", random_state=42)
-        meta_lr.fit(X_meta, y)
-        
-        # Store in payload
-        production_dict["models"][target] = {
-            "svm": svm,
-            "xgb": xgb,
-            "hyb_s88": s88,
-            "hyb_scnn": scnn,
-            "hyb_pca": pca,
-            "hyb_mlp": hyb,
-            "meta_lr": meta_lr
-        }
-        
-    print("\nNOTE: scores reported for this stack are for photos from phones/patterns seen in training; "
-          "accuracy on a new phone or a new NPK combination is expected to be much lower.")
-    print(f"\nExporting final weights to {out / 'production_stack.joblib'}...")
+        print(f"[{target}] training {win['model']} on {len(y)} photos with {params}")
+        if win["model"] == "SVM":
+            model = make_svm(params, probability=True).fit(X, y)
+        else:
+            model = make_xgb(params).fit(X, y, sample_weight=balanced_weights(y))
+        production_dict["models"][target] = {"name": win["model"], "params": params, "model": model}
+
     joblib.dump(production_dict, out / "production_stack.joblib")
-    print("Success! The chatbot API is ready for inference.")
+    print(f"Saved {out / 'production_stack.joblib'}")
 
 
 if __name__ == "__main__":

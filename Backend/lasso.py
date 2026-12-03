@@ -121,6 +121,8 @@ def judge(ms, a):
         why.append("soil touches frame edge (table/wood?)")
     if ms["soil_L"] > a.max_median_L:
         why.append("mask too bright (background?)")
+    if ms["soil_L"] < a.min_median_L:
+        why.append("mask too dark (black border/shadow?)")
     if ms["contrast"] < a.min_contrast:
         why.append("low contrast with background")
     if ms["bright_frac"] > a.max_bright:
@@ -330,6 +332,7 @@ def main():
             p.add_argument("--max-area", type=float, default=0.65, help="max soil fraction of the photo")
             p.add_argument("--max-edge", type=float, default=0.03, help="max share of the mask outline on the frame edge")
             p.add_argument("--max-median-L", type=float, default=65.0, help="soil median lightness above this = probably background")
+            p.add_argument("--min-median-L", type=float, default=15.0, help="soil median lightness below this = black border or shadow")
             p.add_argument("--min-contrast", type=float, default=15.0, help="min lightness gap between background and soil")
             p.add_argument("--max-bright", type=float, default=0.05, help="max share of mask pixels as light as the background")
         if name == "auto":
