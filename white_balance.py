@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""
-STEP 1 - White balance / standardisation of every photo.
 
-Automatically detects whether each photo is on flat bond 'paper' or in a white 'container'
-(even when a pattern folder like 010 has a mix of both), or you can force specific folders
-with --container / --paper.
-
-    python 01_white_balance.py data --out standardized --n-per-pattern 0
-"""
 import argparse
 from pathlib import Path
 

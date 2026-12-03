@@ -1,0 +1,22 @@
+SVM vs XGBoost per nutrient
+1443 photos | 19 patterns | groups of 5 consecutive photos | 79 features (meta OFF) | 80/20 group split | 5-fold stratified group CV | 100 permutations
+
+nutrient   model  winner  cv_f1_macro  test_accuracy  test_precision_macro  test_recall_macro  test_f1_macro  test_rmse  test_cohen_kappa  train_time_s  baseline_f1_macro  permutation_p  mcnemar_p
+       N     SVM    True       0.8331         0.9041                0.8304             0.9154         0.8594     0.3258            0.8364        0.0169             0.2331         0.0099     0.3075
+       N XGBoost   False       0.7925         0.8836                0.8039             0.8533         0.8232     0.3837            0.7977        0.6939             0.2331         0.0099     0.3075
+       P     SVM    True       0.7908         0.8041                0.8071             0.8062         0.8042     0.4762            0.7062        0.0219             0.1705         0.0099     0.2800
+       P XGBoost   False       0.7878         0.8316                0.8336             0.8327         0.8327     0.4464            0.7473        0.9171             0.1705         0.0099     0.2800
+       K     SVM    True       0.8698         0.7993                0.7963             0.8149         0.8023     0.5611            0.6911        0.0376             0.1909         0.0099     1.0000
+       K XGBoost   False       0.8679         0.8028                0.7993             0.8255         0.8076     0.4886            0.6973        0.7402             0.1909         0.0099     1.0000
+
+Best parameters:
+  N SVM: {"kernel": "rbf", "C": 100, "gamma": 0.01, "class_weight": null}
+  N XGBoost: {"n_estimators": 500, "max_depth": 3, "learning_rate": 0.1, "subsample": 1.0, "colsample_bytree": 0.8}
+  P SVM: {"kernel": "rbf", "C": 10, "gamma": "scale", "class_weight": null}
+  P XGBoost: {"n_estimators": 300, "max_depth": 5, "learning_rate": 0.05, "subsample": 0.8, "colsample_bytree": 1.0}
+  K SVM: {"kernel": "rbf", "C": 100, "gamma": 0.01, "class_weight": "balanced"}
+  K XGBoost: {"n_estimators": 500, "max_depth": 3, "learning_rate": 0.05, "subsample": 0.8, "colsample_bytree": 0.8}
+
+winner = higher cross-validated macro F1 (test set not used to choose).
+permutation_p < 0.05: the model scores better than with shuffled labels, i.e. it learned more than chance.
+mcnemar_p < 0.05: SVM and XGBoost differ significantly on the testing set.

@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""
-STEP 2 - Isolate the soil (remove paper / container / desk / wood) and save one mask + isolated soil photo per image.
-"""
+
 import argparse
 from pathlib import Path
 

@@ -1,0 +1,7 @@
+nutrient,model,photos,correct,accuracy,macro_f1
+N,SVM,2,1,0.5,0.333
+N,XGBoost,2,1,0.5,0.333
+P,SVM,2,1,0.5,0.333
+P,XGBoost,2,2,1.0,1.0
+K,SVM,2,1,0.5,0.333
+K,XGBoost,2,1,0.5,0.333

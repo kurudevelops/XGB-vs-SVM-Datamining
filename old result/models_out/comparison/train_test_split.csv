@@ -1,0 +1,7 @@
+nutrient,set,photos,groups,photos_Low,photos_Medium,photos_High
+N,train,1151,237,96,627,428
+N,test,292,59,25,157,110
+P,train,1152,237,387,399,366
+P,test,291,59,97,100,94
+K,train,1154,236,244,449,461
+K,test,289,60,60,113,116

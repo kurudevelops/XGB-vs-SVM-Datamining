@@ -1,24 +1,5 @@
 #!/usr/bin/env python3
-"""
-Model comparison: SVM vs XGBoost for each nutrient (N, P, K), following the paper's methodology.
 
-For each nutrient separately:
-  1. Split the photo groups 80/20 into training and testing, stratified by that nutrient's class. A group is 5
-     consecutive photos of one pattern and phone (one soil portion), so a portion is never in both sets.
-  2. Grid search on the training set: every combination of Table 1 (SVM) and Table 2 (XGBoost), scored with
-     5-fold stratified group cross-validation. Class weights handle the class imbalance.
-  3. Best combination per model = highest cross-validated macro F1. It is refit on the whole training set.
-  4. Test both best models on the testing set: accuracy, macro precision, macro recall, macro F1, RMSE,
-     Cohen's kappa, confusion matrix and training time. To check the score is real:
-       - baseline: always predicting the most common training class;
-       - permutation test: the labels are shuffled between groups and the cross-validation is re-run
-         N_PERMUTATIONS times; p < 0.05 means the model learned more than chance.
-  5. Winner per nutrient = the model with the higher cross-validated macro F1 (picked without using the test set).
-     McNemar's test on the testing set says whether the two models differ significantly.
-
-Features: the 79 soil features of the pipeline (39 CIELAB colour + 40 texture), meta columns not used.
-Run from the repo root: py model_compare.py          Outputs: models_out/comparison/
-"""
 import json
 import time
 from pathlib import Path
